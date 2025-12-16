@@ -83,6 +83,9 @@ async def force_device_disconnect(address):
     This method relays on the `bluetoothctl` tool to disconnect the device.
     """
 
+    if not (sys.platform in ["linux", "linux2"]):
+        logger.info("Force disconnected not supported on this platform")
+        return
     logger.debug("Forcing disconnect...")
     process = await asyncio.create_subprocess_exec(
         "bluetoothctl","disconnect",address, 

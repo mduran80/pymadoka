@@ -14,6 +14,7 @@ from pymadoka.features.setpoint import SetPointStatus
 from pymadoka.features.operationmode import OperationModeStatus, OperationModeEnum
 from pymadoka.features.power import PowerStateStatus
 from pymadoka.features.clean_filter import ResetCleanFilterTimerStatus
+from sys import platform
 
 def format_output(format,status):
     try:
@@ -21,10 +22,9 @@ def format_output(format,status):
     except:
         print(json.dumps(status,default=str))
 
-import threading
-import time
-
 logger = logging.getLogger(__name__)
+
+force_disconnect = platform in ['linux', 'linux2']
 
 class LoadingThread(threading.Thread):
     
@@ -92,7 +92,7 @@ def coro(f):
 @click.pass_context
 @click.option('-a', '--address', required=True, type=str, help="Bluetooth MAC address of the thermostat")
 @click.option('-d', '--adapter', required=False, type=str, default="hci0", show_default=True, help="Name of the Bluetooth adapter to be used for the connection")
-@click.option('--force-disconnect/--not-force-disconnect', default="True", show_default=True, help="Should disconnect the device to ensure it is recognized (recommended)")
+@click.option('--force-disconnect/--not-force-disconnect', default=force_disconnect, show_default=True, help="Should disconnect the device to ensure it is recognized (recommended)")
 @click.option('-t', '--device-discovery-timeout', type=int, default=5, show_default=True, help = "Timeout for Bluetooth device scan in seconds")
 @click.option('-o', '--log-output', required=False,type=click.Path(), help="Path to the log output file")
 @click.option('--debug', is_flag=True, help="Enable debug logging")
