@@ -58,9 +58,9 @@ def coro(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
         async def p(*args,**kwargs):
-            
-            loading = args[0]["loading"]
-            if loading is not None:
+
+            loading = "loading" in args[0] and args[0]["loading"]
+            if loading:
                 loading.start()
 
             madoka:Controller = args[0]["madoka"]
@@ -69,7 +69,7 @@ def coro(f):
             await discover_devices(timeout = args[0]["timeout"], adapter = args[0]["adapter"])
             await madoka.start()
             status = await f(*args,**kwargs)
-            if loading is not None:
+            if loading:
                 loading.join()
             format_output(args[0]["format"],status)
             
@@ -109,14 +109,13 @@ def cli(ctx,verbose,clean,adapter,log_output,debug,address,force_disconnect, dev
     ctx.obj["timeout"] = device_discovery_timeout
     ctx.obj["adapter"] = adapter
     ctx.obj["force_disconnect"] = force_disconnect
- 
-    loading = LoadingThread(clean)
+
     logging_level = None
     if verbose:
         logging_level = logging.DEBUG if debug else logging.INFO
     else:
-        ctx.obj["loading"] = loading
-        
+        ctx.obj["loading"] = LoadingThread(clean)
+
     logging_filename = log_output
     logging.basicConfig(level=logging_level,
                         filename = logging_filename)
