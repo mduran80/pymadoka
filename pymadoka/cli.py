@@ -1,7 +1,6 @@
 import asyncio
 import logging
-from pymadoka.connection import discover_devices, force_device_disconnect
-
+from pymadoka.connection import force_device_disconnect, discover_device
 
 import click
 import time
@@ -15,6 +14,7 @@ from pymadoka.features.setpoint import SetPointStatus
 from pymadoka.features.operationmode import OperationModeStatus, OperationModeEnum
 from pymadoka.features.power import PowerStateStatus
 from pymadoka.features.clean_filter import ResetCleanFilterTimerStatus
+from sys import platform
 
 def format_output(format,status):
     try:
@@ -22,10 +22,9 @@ def format_output(format,status):
     except:
         print(json.dumps(status,default=str))
 
-import threading
-import time
-
 logger = logging.getLogger(__name__)
+
+force_disconnect = platform in ['linux', 'linux2']
 
 class LoadingThread(threading.Thread):
     
@@ -58,21 +57,27 @@ def coro(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
         async def p(*args,**kwargs):
-            
-            loading = args[0]["loading"]
-            if loading is not None:
+
+            loading = "loading" in args[0] and args[0]["loading"]
+            if loading:
                 loading.start()
 
             madoka:Controller = args[0]["madoka"]
             if args[0]["force_disconnect"]:
                 await force_device_disconnect(madoka.connection.address)
-            await discover_devices(timeout = args[0]["timeout"], adapter = args[0]["adapter"])
-            await madoka.start()
-            status = await f(*args,**kwargs)
-            if loading is not None:
-                loading.join()
-            format_output(args[0]["format"],status)
-            
+            device = await discover_device(address=madoka.connection.address, timeout=args[0]["timeout"],
+                                           adapter=args[0]["adapter"])
+            if device:
+                await madoka.start()
+                status = await f(*args, **kwargs)
+                if loading:
+                    loading.join()
+                format_output(args[0]["format"], status)
+            else:
+                if loading:
+                    loading.join()
+                logger.error("Device not found")
+                return
         try:
             return asyncio.run(p(*args, **kwargs)) 
         except KeyboardInterrupt:
@@ -89,7 +94,7 @@ def coro(f):
 @click.pass_context
 @click.option('-a', '--address', required=True, type=str, help="Bluetooth MAC address of the thermostat")
 @click.option('-d', '--adapter', required=False, type=str, default="hci0", show_default=True, help="Name of the Bluetooth adapter to be used for the connection")
-@click.option('--force-disconnect/--not-force-disconnect', default="True", show_default=True, help="Should disconnect the device to ensure it is recognized (recommended)")
+@click.option('--force-disconnect/--not-force-disconnect', default=force_disconnect, show_default=True, help="Should disconnect the device to ensure it is recognized (recommended)")
 @click.option('-t', '--device-discovery-timeout', type=int, default=5, show_default=True, help = "Timeout for Bluetooth device scan in seconds")
 @click.option('-o', '--log-output', required=False,type=click.Path(), help="Path to the log output file")
 @click.option('--debug', is_flag=True, help="Enable debug logging")
@@ -109,14 +114,13 @@ def cli(ctx,verbose,clean,adapter,log_output,debug,address,force_disconnect, dev
     ctx.obj["timeout"] = device_discovery_timeout
     ctx.obj["adapter"] = adapter
     ctx.obj["force_disconnect"] = force_disconnect
- 
-    loading = LoadingThread(clean)
+
     logging_level = None
     if verbose:
         logging_level = logging.DEBUG if debug else logging.INFO
     else:
-        ctx.obj["loading"] = loading
-        
+        ctx.obj["loading"] = LoadingThread(clean)
+
     logging_filename = log_output
     logging.basicConfig(level=logging_level,
                         filename = logging_filename)

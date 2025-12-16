@@ -9,7 +9,7 @@ import subprocess
 import sys
 from enum import Enum
 
-from bleak import BleakClient,BleakScanner,discover
+from bleak import BleakClient,BleakScanner
 from typing import Dict
 
 from pymadoka.transport import Transport, TransportDelegate
@@ -56,6 +56,26 @@ async def discover_devices(timeout=5,adapter="hci0", force_disconnect = True):
     DISCOVERED_DEVICES_CACHE = scanner.discovered_devices
     return DISCOVERED_DEVICES_CACHE
 
+async def discover_device(address, timeout=5, adapter="hci0", force_disconnect=True):
+    """Trigger a bluetooth devices discovery on the adapter looking for a known address for the timeout interval.
+
+    This method must be called before any connection attempt.
+
+    Args:
+        address(str): MAC address of the device
+        timeout(int): Timeout used for the device discovery (default 5s)
+        adapter (str): Bluetooth adapter
+    Returns:
+        BLEDevice: The found device or None
+
+    """
+    global DISCOVERED_DEVICES_CACHE
+
+    res = await BleakScanner.find_device_by_address(device_identifier=address, timeout=timeout)
+    DISCOVERED_DEVICES_CACHE = [res]
+    return res
+
+
 async def force_device_disconnect(address):
 
     """Force a device disconnect so it can be listed during the scan.
@@ -63,6 +83,9 @@ async def force_device_disconnect(address):
     This method relays on the `bluetoothctl` tool to disconnect the device.
     """
 
+    if not (sys.platform in ["linux", "linux2"]):
+        logger.info("Force disconnected not supported on this platform")
+        return
     logger.debug("Forcing disconnect...")
     process = await asyncio.create_subprocess_exec(
         "bluetoothctl","disconnect",address, 
