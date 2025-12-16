@@ -10,7 +10,7 @@ class ResetCleanFilterTimerStatus(FeatureStatus):
     """
     This class is used to store the parameters used to reset the Clean Filter Indicator.
     """
-    CLEAN_FILTER_TIMER_RESET_IDX = 0xFE
+    CLEAN_FILTER_TIMER_RESET_IDX = 0x51
 
     def set_values(self, values):
         """See base class."""
