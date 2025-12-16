@@ -1,7 +1,6 @@
 import asyncio
 import logging
-from pymadoka.connection import discover_devices, force_device_disconnect
-
+from pymadoka.connection import force_device_disconnect, discover_device
 
 import click
 import time
@@ -66,7 +65,11 @@ def coro(f):
             madoka:Controller = args[0]["madoka"]
             if args[0]["force_disconnect"]:
                 await force_device_disconnect(madoka.connection.address)
-            await discover_devices(timeout = args[0]["timeout"], adapter = args[0]["adapter"])
+            device = await discover_device(address=madoka.connection.address, timeout=args[0]["timeout"],
+                                           adapter=args[0]["adapter"])
+            if not device:
+                logger.error("Device not found")
+                return
             await madoka.start()
             status = await f(*args,**kwargs)
             if loading:
