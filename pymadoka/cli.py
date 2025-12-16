@@ -67,15 +67,17 @@ def coro(f):
                 await force_device_disconnect(madoka.connection.address)
             device = await discover_device(address=madoka.connection.address, timeout=args[0]["timeout"],
                                            adapter=args[0]["adapter"])
-            if not device:
+            if device:
+                await madoka.start()
+                status = await f(*args, **kwargs)
+                if loading:
+                    loading.join()
+                format_output(args[0]["format"], status)
+            else:
+                if loading:
+                    loading.join()
                 logger.error("Device not found")
                 return
-            await madoka.start()
-            status = await f(*args,**kwargs)
-            if loading:
-                loading.join()
-            format_output(args[0]["format"],status)
-            
         try:
             return asyncio.run(p(*args, **kwargs)) 
         except KeyboardInterrupt:
