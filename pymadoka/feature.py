@@ -2,6 +2,7 @@
 """
 
 from abc import ABC, abstractmethod
+import asyncio
 import logging
 import json
 from typing import Dict
@@ -17,6 +18,18 @@ class ParseException(Exception):
 
 class NotImplementedException(Exception):
      pass
+
+def _number(value, default):
+    """`value` if it is a real number, else `default`.
+
+    The command policy is read off whatever object the feature was given as
+    its connection; a stand-in (a test double, an older connection class) may
+    not carry it, or carry something that is not a number.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return value
+
 
 class FeatureStatus(ABC):
     """
@@ -120,6 +133,12 @@ class Feature(ABC):
         connection (Connection): Connection to be used to send messages
         status (FeatureStatus): Status 
     """
+
+    # Whether `Controller.update` reads this feature on every poll cycle. A
+    # feature that costs several round-trips to read, for a setting that only
+    # changes when somebody changes it, is not worth that on every cycle.
+    polled = True
+
     def __init__(self, connection: Connection):
         """Inits the feature with the connection.
 
@@ -129,6 +148,12 @@ class Feature(ABC):
         self.connection = connection
         self.status = None
         super().__init__()
+
+    @property
+    def log_id(self) -> str:
+        """Device address and feature name, so the log lines of several
+        devices controlled from the same process can be told apart."""
+        return f"[{getattr(self.connection, 'address', None)}] {self.__class__.__name__}"
     
     
     @abstractmethod
@@ -162,6 +187,89 @@ class Feature(ABC):
         """
         pass
 
+    async def _send_command(self, cmd_id:int, payload:bytearray) -> bytes:
+        """Send a command and wait for its response, retrying a timeout.
+
+        The connection's command policy decides how long one attempt waits
+        (`command_timeout`) and how many attempts are made
+        (`command_max_tries`); the default is a single 10 s attempt. Only a
+        timeout is retried: the commands carry absolute values, so sending
+        one again is harmless. A dropped link is not retried here, it fails
+        at once so the caller can reconnect.
+
+        Every attempt that timed out may still get its reply later. The
+        connection's stale guard drops that many replies for this cmd_id, so
+        a late one cannot resolve the next request and desync the pairing of
+        requests and replies.
+
+        Raises:
+            ConnectionAbortedError: The connection is not available
+            ConnectionException: The link dropped while waiting for the response
+            asyncio.TimeoutError: No response after every attempt
+            asyncio.CancelledError: The calling task was cancelled (propagated)
+        """
+        conn = self.connection
+        tries = max(1, _number(getattr(conn, "command_max_tries", None), 1))
+        timeout = _number(getattr(conn, "command_timeout", None), 10.0)
+        retry_delay = _number(getattr(conn, "command_retry_delay", None), 0.15)
+        timeouts = 0
+        link_lost = False
+        try:
+            for attempt in range(1, tries + 1):
+                try:
+                    return await self._send_once(cmd_id, payload, timeout)
+                except asyncio.TimeoutError:
+                    timeouts += 1
+                    if attempt == tries:
+                        raise
+                    logger.warning(
+                        f"{self.log_id} cmd {cmd_id} timed out "
+                        f"(attempt {attempt}/{tries}), retrying"
+                    )
+                    await asyncio.sleep(retry_delay * attempt)
+                except (ConnectionException, ConnectionAbortedError):
+                    link_lost = True
+                    raise
+            raise AssertionError("unreachable")
+        finally:
+            if not link_lost and timeouts and callable(getattr(conn, "arm_stale_guard", None)):
+                conn.arm_stale_guard(cmd_id, timeouts)
+
+    async def _send_once(self, cmd_id:int, payload:bytearray, timeout:float) -> bytes:
+        """One attempt, with strict queue hygiene.
+
+        On timeout or cancellation the pending future is removed from the
+        connection's request queue: leaving it there would let a late response
+        resolve the abandoned future and permanently desync the FIFO pairing
+        of requests and responses for this cmd_id.
+        """
+        if self.connection.connection_status == ConnectionStatus.ABORTED:
+            raise ConnectionAbortedError("Could not send command: connection is not available")
+
+        response = None
+        try:
+            async with self.connection._operation_lock:
+                response = await self.connection.send(cmd_id, payload)
+                await asyncio.wait_for(asyncio.shield(response), timeout=timeout)
+            return response.result()
+        except asyncio.TimeoutError:
+            if response is not None:
+                self.connection.discard_request(cmd_id, response)
+            raise
+        except CancelledError:
+            if response is not None:
+                self.connection.discard_request(cmd_id, response)
+            if response is not None and response.cancelled():
+                # send() cancelled the request future because the link dropped;
+                # the surrounding task is still alive.
+                if self.connection.connection_status == ConnectionStatus.ABORTED:
+                    raise ConnectionAbortedError(
+                        "Could not send command: connection is not available"
+                    ) from None
+                raise ConnectionException("Could not send command: connection lost") from None
+            # Real task cancellation (caller timeout, shutdown): propagate.
+            raise
+
     async def query(self) -> FeatureStatus:
         """This method is used to query the device for this feature.
 
@@ -174,38 +282,15 @@ class Feature(ABC):
             ConnectionException: If an error appeared during message delivery or reception
             Exception: Any other exception raised is bubbled-up
         """
-
-        if self.connection.connection_status == ConnectionStatus.ABORTED:
-                raise ConnectionAbortedError(f"Could not send command: connection is not available")
-
         cmd_id = self.query_cmd_id()
-        try:
-            
-           
-             new_status = self.new_status()
-             response = await self.connection.send(cmd_id, new_status.serialize())
-             await response
-             result = response.result()
-             logger.debug(f"{self.__class__.__name__} QUERY response received ({len(result)} bytes)")
-             new_status.parse(result)
-             logger.debug(f"{self.__class__.__name__} status updated, new value:\n{json.dumps(vars(new_status), default = str)}")
-             self.status = new_status
-             return self.status             
-        except CancelledError as e:
-            if cmd_id in self.connection.requests:
-                if len(self.connection.requests[cmd_id])>0:
-                    self.connection.requests[cmd_id].pop()
-            if self.connection.connection_status == ConnectionStatus.ABORTED:
-                raise ConnectionAbortedError(f"Could not send command: connection is not available")
-            elif self.connection.connection_status == ConnectionStatus.CONNECTING:
-                pass
-            else:
-                raise ConnectionException(f"Could not send command: message could not be rebuilt")
-        except ConnectionAbortedError as e:
-            raise e
-        except Exception as e:
-            raise e
-        
+        new_status = self.new_status()
+        result = await self._send_command(cmd_id, new_status.serialize())
+        logger.debug(f"{self.log_id} QUERY response received ({len(result)} bytes)")
+        new_status.parse(result)
+        logger.debug(f"{self.log_id} status updated, new value:\n{json.dumps(vars(new_status), default=str)}")
+        self.status = new_status
+        return self.status
+
 
     async def update(self,update_status:FeatureStatus) -> FeatureStatus:
         """This method is used to update the device for this feature.
@@ -238,33 +323,12 @@ class Feature(ABC):
             ConnectionException: If an error appeared during message delivery or reception
             Exception: Any other exception raised is bubbled-up
         """
-
-        if self.connection.connection_status == ConnectionStatus.ABORTED:
-                raise ConnectionAbortedError(f"Could not send command: connection is not available")
-
         cmd_id = self.update_cmd_id()
-        try:
-             response = await self.connection.send(cmd_id, update_status.serialize())
-             await response
-             result = response.result()
-             logger.debug(f"{self.__class__.__name__} UPDATE response received ({len(result)} bytes)")
-             response_status = self.new_status()
-             response_status.parse(result)
-             logger.debug(f"{self.__class__.__name__} status updated, new value:\n{json.dumps(vars(response_status), default = str)}")
-             self.status = update_status
-             return self.status
-        except CancelledError as e:
-            if cmd_id in self.connection.requests:
-                if len(self.connection.requests[cmd_id])>0:
-                    self.connection.requests[cmd_id].pop()
-            if self.connection.connection_status == ConnectionStatus.ABORTED:
-                raise ConnectionAbortedError(f"Could not send command: connection is not available")
-            elif self.connection.connection_status == ConnectionStatus.CONNECTING:
-                pass
-            else:
-                raise ConnectionException(f"Could not send command: message could not be rebuilt")
-        except ConnectionAbortedError as e:
-            raise e
-        except Exception as e:
-            raise e
+        result = await self._send_command(cmd_id, update_status.serialize())
+        logger.debug(f"{self.log_id} UPDATE response received ({len(result)} bytes)")
+        response_status = self.new_status()
+        response_status.parse(result)
+        logger.debug(f"{self.log_id} status updated, new value:\n{json.dumps(vars(update_status), default=str)}")
+        self.status = update_status
+        return self.status
        
